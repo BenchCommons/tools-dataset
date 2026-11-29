@@ -324,3 +324,166 @@ def test_no_temporary_file_is_left_after_success_or_failure(server, tmp_path):
     with pytest.raises(FetchError):
         fetch_resource(tmp_path, "src", bad, attempts=1)
     assert sorted(p.name for p in (tmp_path / "src").iterdir()) == ["a.csv", "a.csv.meta.json"]
+
+
+# Cleanup of temporary files left by crashed downloads (issue #17): R2.5 ---------------------------
+#
+# A live download holds an exclusive flock on its temporary file until it renames or removes it; the
+# kernel releases the lock when the process dies, even on SIGKILL. The cleanup that runs before each
+# download removes only the temporary files of that resource whose lock it can take.
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HEX = "0123456789abcdef"
+LARGE = b"x" * (1 << 20)  # large enough that half of it is written to the temporary file at once
+
+_CHILD = """
+import sys
+from pathlib import Path
+from datasettool.sources.adapters import Resource
+from datasettool.sources.cache import fetch_resource
+cache, url = sys.argv[1], sys.argv[2]
+fetch_resource(Path(cache), "src", Resource(url, "a.csv"), attempts=1, timeout=60)
+"""
+
+
+def _parts(cache):
+    return sorted(p.name for p in (cache / "src").iterdir() if p.name.endswith(".part"))
+
+
+def _start_stalled_download(server, cache):
+    """A child process downloading /a.csv, stopped in the middle of the body; returns it with its temporary file."""
+    server.files["/a.csv"] = LARGE
+    server.stalled["/a.csv"] = server.stalled.get("/a.csv", 0) + 1
+    before = set(_parts(cache)) if (cache / "src").exists() else set()
+    child = subprocess.Popen([sys.executable, "-c", _CHILD, str(cache), server.url("/a.csv")])
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if (cache / "src").exists():
+            new = [n for n in _parts(cache) if n not in before and n.startswith("a.csv.") and len(n) == 27]
+            if new and (cache / "src" / new[0]).stat().st_size > 0:
+                return child, new[0]
+        time.sleep(0.02)
+    child.kill()
+    raise AssertionError("the child download never wrote its temporary file")
+
+
+def _crash(child):
+    child.send_signal(signal.SIGKILL)
+    child.wait(timeout=10)
+
+
+def test_stale_unique_and_legacy_temporaries_are_removed_before_a_download(server, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    stale = [f"a.csv.{HEX}.part", f"a.csv.meta.json.{HEX}.part", "a.csv.part", "a.csv.meta.json.part"]
+    kept = [f"b.csv.{HEX}.part", "b.csv.part", f"a.csv.x.{HEX}.part", "a.csv.0123456789abcdeg.part", "notes.txt"]
+    for name in stale + kept:
+        (src / name).write_text("left by a crash", encoding="utf-8")
+    fetch_resource(tmp_path, "src", _resource(server))
+    assert sorted(p.name for p in src.iterdir()) == sorted(["a.csv", "a.csv.meta.json"] + kept)
+
+
+def test_cleanup_runs_on_refresh_but_not_when_the_file_is_served_from_the_cache(server, tmp_path):
+    r = _resource(server)
+    fetch_resource(tmp_path, "src", r)
+    (tmp_path / "src" / f"a.csv.{HEX}.part").write_text("stale", encoding="utf-8")
+    fetch_resource(tmp_path, "src", r)
+    assert _parts(tmp_path) == [f"a.csv.{HEX}.part"]  # no download, no cleanup
+    fetch_resource(tmp_path, "src", r, refresh=True)
+    assert _parts(tmp_path) == []
+
+
+def test_temporary_file_of_a_live_download_is_kept(server, tmp_path):
+    child, live = _start_stalled_download(server, tmp_path)
+    try:
+        inode = (tmp_path / "src" / live).stat().st_ino
+        fetch_resource(tmp_path, "src", Resource(server.url("/a.csv"), "a.csv"))  # a second download, not stalled
+        assert (tmp_path / "src" / "a.csv").read_bytes() == LARGE
+        assert _parts(tmp_path) == [live] and (tmp_path / "src" / live).stat().st_ino == inode
+        assert child.poll() is None
+    finally:
+        _crash(child)
+    # Once its process is dead, the same file is stale and the next download removes it.
+    fetch_resource(tmp_path, "src", Resource(server.url("/a.csv"), "a.csv"), refresh=True)
+    assert _parts(tmp_path) == []
+
+
+def test_repeated_crashes_leave_at_most_the_last_crashed_download(server, tmp_path):
+    seen = set()
+    for _ in range(5):
+        child, part = _start_stalled_download(server, tmp_path)
+        _crash(child)
+        seen.add(part)
+        assert _parts(tmp_path) == [part]  # the files of every earlier crash are gone
+    assert len(seen) == 5
+    fetch_resource(tmp_path, "src", Resource(server.url("/a.csv"), "a.csv"))
+    assert _parts(tmp_path) == []
+    assert (tmp_path / "src" / "a.csv").read_bytes() == LARGE
+
+
+def test_symlinks_at_temporary_names_are_unlinked_without_touching_their_targets(server, tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target"
+    target.write_text("KEEP", encoding="utf-8")
+    target_dir = outside / "dir"
+    target_dir.mkdir()
+    (target_dir / "inner").write_text("KEEP", encoding="utf-8")
+    (src / "a.csv.part").symlink_to(target)
+    (src / f"a.csv.{HEX}.part").symlink_to(target_dir)
+    (src / "a.csv.meta.json.part").symlink_to(outside / "missing")
+    fetch_resource(tmp_path, "src", _resource(server))
+    assert _parts(tmp_path) == []
+    assert target.read_text(encoding="utf-8") == "KEEP"
+    assert (target_dir / "inner").read_text(encoding="utf-8") == "KEEP"
+    assert not (outside / "missing").exists()
+
+
+def test_directory_at_a_temporary_name_is_left_alone(server, tmp_path):
+    (tmp_path / "src" / f"a.csv.{HEX}.part").mkdir(parents=True)
+    (tmp_path / "src" / f"a.csv.{HEX}.part" / "inner").write_text("KEEP", encoding="utf-8")
+    fetch_resource(tmp_path, "src", _resource(server))
+    assert (tmp_path / "src" / f"a.csv.{HEX}.part" / "inner").read_text(encoding="utf-8") == "KEEP"
+
+
+def test_new_temporary_file_taken_by_a_cleanup_before_it_is_locked_is_replaced(tmp_path, monkeypatch):
+    """The window between os.open and flock in _create_temp: a cleanup locks and removes the new file."""
+    from datasettool.sources import cache
+
+    dest = tmp_path / "a.csv"
+    real_open = os.open
+    stolen = []
+
+    def open_then_steal(path, flags, *args):
+        fd = real_open(path, flags, *args)
+        if not stolen and flags & os.O_CREAT:
+            stolen.append(None)
+            stolen[0] = cache._remove_stale(dest)  # the file is not locked yet, so it looks stale
+        return fd
+
+    monkeypatch.setattr(cache.os, "open", open_then_steal)
+    tmp, fd = cache._create_temp(dest)
+    try:
+        assert stolen == [1]
+        assert tmp.exists()  # a second name, created and locked after the first one was taken
+        assert cache._remove_stale(dest) == 0  # now locked: a cleanup keeps it
+        assert tmp.exists()
+    finally:
+        os.close(fd)
+
+
+def test_without_flock_nothing_is_removed(server, tmp_path, monkeypatch):
+    from datasettool.sources import cache
+
+    monkeypatch.setattr(cache, "fcntl", None)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.csv.part").write_text("stale", encoding="utf-8")
+    fetch_resource(tmp_path, "src", _resource(server))
+    assert _parts(tmp_path) == ["a.csv.part"]
