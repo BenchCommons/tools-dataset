@@ -161,13 +161,25 @@ def _remove_stale(dest: Path) -> int:
     return removed
 
 
+def _commit(fh, tmp: Path, dest: Path) -> None:
+    """Rename the temporary file tmp, open as fh, to dest (R2.5).
+
+    With flock, fh stays open across the rename, so the lock that marks tmp as owned is held until
+    tmp no longer exists under its temporary name. Without flock (Windows), nothing is locked, and
+    an open file cannot be renamed there, so fh is closed first.
+    """
+    fh.flush()
+    if fcntl is None:
+        fh.close()
+    os.replace(tmp, dest)
+
+
 def _write_atomic(dest: Path, content: bytes) -> None:
     tmp, fd = _create_temp(dest)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(content)
-            fh.flush()
-            os.replace(tmp, dest)  # while the lock is still held
+            _commit(fh, tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -191,7 +203,6 @@ def _download(url: str, dest: Path, timeout: float, user_agent: str) -> dict:
                 fh.write(block)
                 h.update(block)
                 size += len(block)
-        fh.flush()
         if announced is not None:
             try:
                 expected = int(announced)
@@ -209,12 +220,14 @@ def _download(url: str, dest: Path, timeout: float, user_agent: str) -> dict:
         # without metadata (the same state as a file saved by hand), never metadata describing another file.
         meta_file = dest.with_name(dest.name + ".meta.json")
         meta_file.unlink(missing_ok=True)
-        os.replace(tmp, dest)
+        _commit(fh, tmp, dest)
         _write_atomic(meta_file, (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
         return meta
     finally:
+        if fh is not None and fcntl is None:
+            fh.close()  # without flock (Windows), an open file can be neither renamed nor removed
         if tmp is not None:
-            tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)  # with flock, removed while still locked
         if fh is not None:
             fh.close()
 

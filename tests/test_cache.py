@@ -337,6 +337,7 @@ import signal
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 HEX = "0123456789abcdef"
 LARGE = b"x" * (1 << 20)  # large enough that half of it is written to the temporary file at once
@@ -487,3 +488,108 @@ def test_without_flock_nothing_is_removed(server, tmp_path, monkeypatch):
     (tmp_path / "src" / "a.csv.part").write_text("stale", encoding="utf-8")
     fetch_resource(tmp_path, "src", _resource(server))
     assert _parts(tmp_path) == ["a.csv.part"]
+
+
+def _track_handles(monkeypatch, cache):
+    """Record the file objects the cache opens on temporary files, and every rename it makes."""
+    handles, renames = [], []
+    real_fdopen, real_replace = os.fdopen, os.replace
+
+    def fdopen(fd, *args, **kwargs):
+        fh = real_fdopen(fd, *args, **kwargs)
+        handles.append(fh)
+        return fh
+
+    def replace(src, dst):
+        renames.append((os.path.basename(src), [fh.closed for fh in handles]))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cache.os, "fdopen", fdopen)
+    monkeypatch.setattr(cache.os, "replace", replace)
+    return renames
+
+
+def test_without_flock_the_temporary_file_is_closed_before_the_rename(server, tmp_path, monkeypatch):
+    """Windows cannot rename an open file, so without flock every handle is closed before os.replace."""
+    from datasettool.sources import cache
+
+    monkeypatch.setattr(cache, "fcntl", None)
+    renames = _track_handles(monkeypatch, cache)
+    dest = fetch_resource(tmp_path, "src", _resource(server))
+    assert dest.read_bytes() == BODY
+    assert [name.split(".")[-1] for name, _ in renames] == ["part", "part"]  # body, then metadata
+    assert all(all(closed) for _, closed in renames)
+    assert _parts(tmp_path) == []
+
+
+def test_with_flock_the_temporary_file_stays_locked_until_the_rename(server, tmp_path, monkeypatch):
+    import fcntl
+
+    from datasettool.sources import cache
+
+    real_replace = os.replace
+    checked = []
+
+    def replace(src, dst):
+        fd = os.open(src, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):  # a cleanup could not take it right before the rename
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        checked.append(os.path.basename(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cache.os, "replace", replace)
+    fetch_resource(tmp_path, "src", _resource(server))
+    assert len(checked) == 2 and all(name.endswith(".part") for name in checked)
+
+
+def test_cleanup_keeps_a_legacy_part_replaced_by_another_file_after_it_was_locked(tmp_path, monkeypatch):
+    """The inode guard: a different file that takes the legacy name between open and unlink is kept."""
+    import fcntl
+    from types import SimpleNamespace
+
+    from datasettool.sources import cache
+
+    dest = tmp_path / "a.csv"
+    legacy = tmp_path / "a.csv.part"
+    legacy.write_text("OLD", encoding="utf-8")
+    newer = tmp_path / "incoming"
+    newer.write_text("NEW", encoding="utf-8")
+
+    def flock(fd, op):
+        fcntl.flock(fd, op)
+        os.replace(newer, legacy)  # the name now names another file
+
+    monkeypatch.setattr(cache, "fcntl", SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB, flock=flock))
+    assert cache._remove_stale(dest) == 0
+    assert legacy.read_text(encoding="utf-8") == "NEW"
+
+
+def test_without_flock_a_failed_download_closes_the_temporary_file_before_removing_it(server, tmp_path, monkeypatch):
+    """Windows cannot remove an open file either: the failure path must close before unlinking."""
+    from datasettool.sources import cache
+
+    monkeypatch.setattr(cache, "fcntl", None)
+    handles = []
+    real_fdopen, real_unlink = os.fdopen, Path.unlink
+    unlinked = []
+
+    def fdopen(fd, *args, **kwargs):
+        fh = real_fdopen(fd, *args, **kwargs)
+        handles.append(fh)
+        return fh
+
+    def unlink(self, *args, **kwargs):
+        if self.name.endswith(".part"):
+            unlinked.append([fh.closed for fh in handles])
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(cache.os, "fdopen", fdopen)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    server.truncated.add("/a.csv")
+    with pytest.raises(FetchError, match="incomplete download"):
+        fetch_resource(tmp_path, "src", _resource(server), attempts=1)
+    assert unlinked and all(all(closed) for closed in unlinked)
+    assert _parts(tmp_path) == []
