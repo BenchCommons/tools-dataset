@@ -63,6 +63,10 @@ class LocalServer:
         self.responses: dict[str, list[int]] = {}  # path -> HTTP codes served in sequence before serving
         self.content_length: dict[str, str] = {}  # path -> literal Content-Length (for malformed values)
         self.requests: list[tuple[str, str]] = []  # (path, User-Agent)
+        # path -> how many responses send half the body and then hang until the test ends,
+        # so a client can be killed in the middle of a download
+        self.stalled: dict[str, int] = {}
+        self.release = threading.Event()
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -89,6 +93,12 @@ class LocalServer:
                 if self.path in server.content_types:
                     self.send_header("Content-Type", server.content_types[self.path])
                 self.end_headers()
+                if server.stalled.get(self.path, 0) > 0:
+                    server.stalled[self.path] -= 1
+                    self.wfile.write(body[: len(body) // 2])
+                    self.wfile.flush()
+                    server.release.wait(30)
+                    return
                 self.wfile.write(body)
 
             def log_message(self, *args):
@@ -116,5 +126,6 @@ def server():
     thread = threading.Thread(target=s.httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield s
+    s.release.set()
     s.httpd.shutdown()
     s.httpd.server_close()
