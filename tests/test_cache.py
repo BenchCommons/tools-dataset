@@ -593,3 +593,72 @@ def test_without_flock_a_failed_download_closes_the_temporary_file_before_removi
         fetch_resource(tmp_path, "src", _resource(server), attempts=1)
     assert unlinked and all(all(closed) for closed in unlinked)
     assert _parts(tmp_path) == []
+
+
+def test_failed_flush_on_refresh_keeps_the_previous_data_and_metadata(server, tmp_path, monkeypatch):
+    """The body is flushed before the old metadata is removed: a full disk at flush changes nothing."""
+    import errno
+
+    from datasettool.sources import cache
+
+    r = _resource(server)
+    fetch_resource(tmp_path, "src", r)
+    data = tmp_path / "src" / "a.csv"
+    meta = tmp_path / "src" / "a.csv.meta.json"
+    old_data, old_meta = data.read_bytes(), meta.read_bytes()
+    server.files["/a.csv"] = b"new version\n"
+    real_fdopen = os.fdopen
+
+    class FullOnFlush:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def __getattr__(self, name):
+            return getattr(self._fh, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self._fh.close()
+
+        def flush(self):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(cache.os, "fdopen", lambda fd, mode: FullOnFlush(real_fdopen(fd, mode)))
+    with pytest.raises(FetchError, match="No space left on device"):
+        fetch_resource(tmp_path, "src", r, refresh=True, attempts=1)
+    assert data.read_bytes() == old_data
+    assert meta.read_bytes() == old_meta
+    assert _parts(tmp_path) == []
+
+
+def test_create_temp_uses_another_name_when_the_new_file_is_already_locked(tmp_path, monkeypatch):
+    """The BlockingIOError branch: a cleanup holds the new file's lock, so the creator gives the name up."""
+    import errno
+    import fcntl
+    from types import SimpleNamespace
+
+    from datasettool.sources import cache
+
+    calls = []
+
+    def flock(fd, op):
+        calls.append(fd)
+        if len(calls) == 1:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return fcntl.flock(fd, op)
+
+    monkeypatch.setattr(cache, "fcntl", SimpleNamespace(LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB, flock=flock))
+    tmp, fd = cache._create_temp(tmp_path / "a.csv")
+    try:
+        names = sorted(p.name for p in tmp_path.iterdir())
+        assert len(calls) == 2 and len(names) == 2 and tmp.name in names  # the given-up name is left to the cleanup
+        probe = os.open(tmp, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(probe)
+    finally:
+        os.close(fd)

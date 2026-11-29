@@ -203,6 +203,9 @@ def _download(url: str, dest: Path, timeout: float, user_agent: str) -> dict:
                 fh.write(block)
                 h.update(block)
                 size += len(block)
+        # Flushed before anything in the cache changes: a full disk here keeps the previous version
+        # and its metadata (R2.5). _commit flushes again, which is then a no-op.
+        fh.flush()
         if announced is not None:
             try:
                 expected = int(announced)
